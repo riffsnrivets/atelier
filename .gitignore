@@ -1,0 +1,6 @@
+# Derleme çıktıları
+*.dat
+*.lno
+__pycache__/
+*.atolye.tmp
+dist/
