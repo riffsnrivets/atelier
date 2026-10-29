@@ -23,7 +23,7 @@ def main():
     args = p.parse_args()
 
     surum = re.search(r'^SURUM = "([^"]+)"', (ARAC / "dagitici.py").read_text(encoding="utf-8"), re.M).group(1)
-    for gerekli in ("dagitici.py", "izin_denetci.py", "kur.py", "kur.bat", "KILAVUZ.md", "README.md",
+    for gerekli in ("dagitici.py", "izin_denetci.py", "kur.py", "kur.bat", "kurulum.py", "kurulum.bat", "KILAVUZ.md", "README.md", "KURULUM_AJANI.md", "ajanlar/atolye-kurulum.md",
                     "sablonlar/AGENTS.md", "sablonlar/tasks.json"):
         if not (ARAC / gerekli).exists():
             sys.exit(f"Eksik dosya: {gerekli}")

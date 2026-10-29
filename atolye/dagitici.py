@@ -20,6 +20,7 @@ Komutlar:
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import glob
 import json
@@ -32,7 +33,7 @@ import time
 import sys
 from pathlib import Path
 
-SURUM = "1.0.0"
+SURUM = "1.1.0"
 
 ASAMALAR = ("bekliyor", "işçide", "incelemede", "kapandı", "takıldı")
 
@@ -44,6 +45,16 @@ VARSAYILAN_AYARLAR = {
     "agy": None,        # boşsa PATH'te aranır
     "claude": None,     # boşsa PATH'te aranır
     "claude_model": "sonnet",
+    # Codex modeli ve düşünme seviyesi (minimal|low|medium|high|xhigh). Boşsa Codex'in kendi ayarı
+    # (~/.codex/config.toml) kullanılır. Görev dosyasında `model:` ve `efor:` bunları o görev için ezer.
+    "codex_model": None,
+    "codex_efor": None,
+    "codex_inceleme_efor": "low",  # Codex inceleyiciyken; inceleme kotayı düşük seviyede daha az harcar
+    # İş türü → işçi. Kullanıcı seçer (`atolye yonlendirme tür işçi`); `atolye yeni --tur X` buna göre atar,
+    # `--isci` tek seferlik ezer. agy atölyede komutla dosya üretemediği için yalnız dosya yazmayla biten işler.
+    "yonlendirme": {"kod": "codex", "blender": "codex", "derleme": "codex", "test": "codex",
+                    "arastirma": "agy", "belge": "agy", "cok_adimli": "claude"},
+    "varsayilan_isci": "codex",
     "fteqcc": None,     # görev dosyasındaki `derleyici:` bunu ezer
     # İşi yapan → inceleyebilecekler, tercih sırasıyla. Seçimi yönetici yapar (`incele --inceleyici`).
     "inceleme_matrisi": {"agy": ["codex", "claude"], "codex": ["claude"], "claude": ["codex"]},
@@ -114,6 +125,8 @@ def ayarlar():
     ay = dict(VARSAYILAN_AYARLAR)
     if AYARLAR.exists():
         ay.update(json.loads(AYARLAR.read_text(encoding="utf-8")))
+    # Kullanıcının tablosu varsayılanın üstüne biner: yalnız değiştirdiği türleri yazması yeter.
+    ay["yonlendirme"] = {**VARSAYILAN_AYARLAR["yonlendirme"], **(ay.get("yonlendirme") or {})}
     for arac in ("codex", "agy", "claude"):
         ay[arac] = ay.get(arac) or shutil.which(arac)
     return ay
@@ -131,8 +144,116 @@ def durum_oku():
     return {"gorevler": {}}
 
 
-def durum_yaz(d):
-    DURUM.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+@contextlib.contextmanager
+def durum_kilidi(bekleme_sn=60, bayat_sn=300):
+    """durum.json'a yazan herkes bu kilidi alır (durum.lock, atomik oluşturma). Komutlar uzun sürer ve aynı
+    anda birden fazla atolye süreci çalışabilir; kilit yalnızca oku-değiştir-yaz anında tutulur."""
+    kilit = DURUM.with_suffix(".lock")
+    son = time.time() + bekleme_sn
+    while True:
+        try:
+            fd = os.open(kilit, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {simdi()}".encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - kilit.stat().st_mtime > bayat_sn:  # çöken süreçten kalmış kilit
+                    kilit.unlink(missing_ok=True)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.time() > son:
+                sys.exit(f"durum.json kilidi {bekleme_sn} sn içinde alınamadı: {kilit} (başka atolye süreci?)")
+            time.sleep(0.1)
+    try:
+        yield
+    finally:
+        kilit.unlink(missing_ok=True)
+
+
+def durum_dosyaya(d):
+    gecici = DURUM.with_suffix(".json.tmp")
+    gecici.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(gecici, DURUM)
+
+
+def durum_yaz(d, gid):
+    """Yalnızca `gid` görevinin kaydını yazar: durum.json kilit altında yeniden okunur, o arada başka
+    süreçlerin değiştirdiği kayıtlar korunur. (1.0.0 bütün sözlüğü yazıyordu; paralel iki komut
+    birbirinin kaydını siliyordu.)"""
+    with durum_kilidi():
+        guncel = durum_oku()
+        guncel.setdefault("gorevler", {})[gid] = d["gorevler"][gid]
+        durum_dosyaya(guncel)
+
+
+AYLAR = {a: i + 1 for i, a in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                                         "nov", "dec"))}
+
+
+def kota_saati(metin, simdiki=None):
+    """Kota mesajındaki yenilenme anını datetime olarak döner: 'try again at 5:41 PM' ya da
+    'try again at Oct 27th, 2026 3:46 AM'. Okunamazsa None."""
+    simdiki = simdiki or dt.datetime.now()
+    m = re.search(r"try again at\s+(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\s+)?"
+                  r"(\d{1,2}):(\d{2})\s*([AaPp][Mm])?", metin)
+    if not m:
+        return None
+    ay_adi, gun, yil, saat, dakika, ogle = m.groups()
+    saat, dakika = int(saat), int(dakika)
+    if ogle:
+        saat = saat % 12 + (12 if ogle.lower() == "pm" else 0)
+    if ay_adi and ay_adi.lower() in AYLAR:
+        return dt.datetime(int(yil), AYLAR[ay_adi.lower()], int(gun), saat, dakika)
+    an = simdiki.replace(hour=saat, minute=dakika, second=0, microsecond=0)
+    return an if an > simdiki else an + dt.timedelta(days=1)
+
+
+def saat_bekle(hedef, neden):
+    """`hedef` (datetime) gelene kadar uyur; dakikada bir kalan süreyi yazar."""
+    while True:
+        kalan = (hedef - dt.datetime.now()).total_seconds()
+        if kalan <= 0:
+            return
+        print(f"  {neden}: {hedef:%Y-%m-%d %H:%M} bekleniyor ({int(kalan // 60)} dk kaldı)", flush=True)
+        time.sleep(min(60, kalan))
+
+
+def baslangic_saati(args):
+    """`--saat HH:MM` (geçmişse yarın) ya da `--sonra DK`."""
+    if getattr(args, "saat", None):
+        m = re.fullmatch(r"(\d{1,2})[:.](\d{2})", args.saat.strip())
+        if not m:
+            sys.exit(f"--saat biçimi HH:MM olmalı: {args.saat}")
+        simdiki = dt.datetime.now()
+        an = simdiki.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        return an if an > simdiki else an + dt.timedelta(days=1)
+    if getattr(args, "sonra", None):
+        return dt.datetime.now() + dt.timedelta(minutes=args.sonra)
+    return None
+
+
+def tur_suresi(args, bilgi, ay):
+    """Tur üst sınırı (sn): `--sure DK` > görev başlığında `sure_dk:` > ayarlar `zaman_asimi_sn`."""
+    if getattr(args, "sure", None):
+        return int(args.sure * 60)
+    if bilgi.get("sure_dk"):
+        try:
+            return int(float(bilgi["sure_dk"]) * 60)
+        except ValueError:
+            sys.exit(f"sure_dk sayı olmalı: {bilgi['sure_dk']}")
+    return ay.get("zaman_asimi_sn", 1800)
+
+
+def kota_mesaji(metin):
+    """Codex/ChatGPT kullanım sınırı mesajı varsa yenilenme bilgisiyle döner."""
+    m = re.search(r"hit your usage limit.*?try again at ([^.\n]+)", metin, re.I | re.S)
+    if m:
+        return f"kota doldu (yenilenme: {m.group(1).strip()})"
+    if re.search(r"usage limit|rate limit exceeded|quota exceeded", metin, re.I):
+        return "kota doldu"
+    return None
 
 
 def gunluge_yaz(kim, ne):
@@ -151,7 +272,7 @@ def on_bilgi(metin):
     for satir in satirlar[1:]:
         if satir.strip() == "---":
             break
-        if ":" in satir:
+        if ":" in satir and not satir.lstrip().startswith("#"):
             k, v = satir.split(":", 1)
             bilgi[k.strip()] = v.strip()
     return bilgi
@@ -372,11 +493,13 @@ def agy_denetim(baslangic):
 
 # ---------- işçiler ----------
 
-def isci_komutu(isci, ay, tur_dir, son_mesaj, goruntuler=()):
-    """(komut, istem stdin'den mi). Aynı komutlar inceleyici çalıştırmak için de kullanılır."""
+def isci_komutu(isci, ay, tur_dir, son_mesaj, goruntuler=(), model=None, efor=None):
+    """(komut, istem stdin'den mi). Aynı komutlar inceleyici çalıştırmak için de kullanılır.
+    model/efor: Codex için `-m` ve `model_reasoning_effort`; Claude için `--model` (efor yok sayılır)."""
     if isci == "codex":
+        secim = (["-m", model] if model else []) + (["-c", f"model_reasoning_effort={efor}"] if efor else [])
         return [
-            arac_yolu(ay, "codex"), "--search", "exec",
+            arac_yolu(ay, "codex"), "--search", "exec", *secim,
             *[a for y in goruntuler for a in ("-i", str(y))],
             "--sandbox", "workspace-write",
             "--skip-git-repo-check",
@@ -391,7 +514,7 @@ def isci_komutu(isci, ay, tur_dir, son_mesaj, goruntuler=()):
         # Claude Code'un güvenlik sınıflandırıcısı onaylar ya da gerekçeyle reddeder (başsız modda takılmaz).
         return [
             arac_yolu(ay, "claude"), "-p",
-            "--model", ay.get("claude_model", "sonnet"),
+            "--model", model or ay.get("claude_model", "sonnet"),
             "--permission-mode", "auto",
             "--no-session-persistence",
             "--output-format", "stream-json", "--verbose",  # araç kaydı için (araclar_cikar)
@@ -454,27 +577,51 @@ def istem_hazirla(gorev_metni, tur, onceki_geribildirim, derleme, isci):
 # ---------- komutlar ----------
 
 def k_yeni(args):
-    d = durum_oku()
-    no = len(d["gorevler"]) + 1
-    gid = f"gorev-{no:03d}"
+    ay = ayarlar()
+    if args.tur and args.tur not in ay["yonlendirme"]:
+        sys.exit(f"Bilinmeyen iş türü: {args.tur}. Türler: {', '.join(ay['yonlendirme'])} "
+                 f"(eklemek için: atolye yonlendirme {args.tur} codex)")
+    args.isci = args.isci or (ay["yonlendirme"][args.tur] if args.tur else ay.get("varsayilan_isci", "codex"))
     GOREVLER.mkdir(exist_ok=True)
+    with durum_kilidi():
+        d = durum_oku()
+        # Kayıt sayısı değil en büyük numara: silinmiş/eksik kayıt yüzünden aynı numara iki kez verilmesin.
+        numaralar = [int(m.group(1)) for k in list(d["gorevler"]) + [p.stem for p in GOREVLER.glob("gorev-*.md")]
+                     if (m := re.fullmatch(r"gorev-(\d+)", k))]
+        no = max(numaralar, default=0) + 1
+        gid = f"gorev-{no:03d}"
+        d["gorevler"][gid] = {
+            "baslik": args.baslik, "isci": args.isci, "asama": "bekliyor",
+            "tur": 0, "tur_siniri": args.tur_siniri, "turlar": [], "olusturuldu": simdi(),
+        }
+        durum_dosyaya(d)
     yol = GOREVLER / f"{gid}.md"
     baz = args.baz or ""
     yol.write_text(
-        f"---\nisci: {args.isci}\ntur_siniri: {args.tur_siniri}\nbaz: {baz}\nderleme: {'evet' if baz else 'hayir'}\n---\n\n"
+        f"---\nisci: {args.isci}\n" + (f"is_turu: {args.tur}\n" if args.tur else "") +
+        f"tur_siniri: {args.tur_siniri}\nbaz: {baz}\nderleme: {'evet' if baz else 'hayir'}\n"
+        f"# sure_dk: 45      (isteğe bağlı tur süresi; varsayılan ayarlar.json zaman_asimi_sn)\n---\n\n"
         f"# {args.baslik}\n\n## Hedef\n\n\n## Kabul kriterleri\n\n1. \n\n## Kapsam\n\n- Dokunma: \n- Koru: \n",
         encoding="utf-8",
     )
-    d["gorevler"][gid] = {
-        "baslik": args.baslik, "isci": args.isci, "asama": "bekliyor",
-        "tur": 0, "tur_siniri": args.tur_siniri, "turlar": [], "olusturuldu": simdi(),
-    }
-    durum_yaz(d)
-    gunluge_yaz("Claude", f"{gid} oluşturuldu: {args.baslik} (işçi: {args.isci})")
+    gunluge_yaz("Claude", f"{gid} oluşturuldu: {args.baslik} (işçi: {args.isci}{', tür: ' + args.tur if args.tur else ''})")
     print(yol)
 
 
 def k_calistir(args):
+    """--saat/--sonra ile ileri saatte başlar; --kota-bekle ile kota yüzünden düşen turu yenilenme saatinde yeniden dener."""
+    hedef = baslangic_saati(args)
+    if hedef:
+        saat_bekle(hedef, f"{args.gorev} başlangıcı")
+    for deneme in range(1 + (args.kota_bekle if getattr(args, "kota_bekle", 0) else 0)):
+        sonuc = calistir_tur(args)
+        if not (sonuc and sonuc.get("kota_yenilenme")) or deneme == args.kota_bekle:
+            return
+        yenilenme = dt.datetime.fromisoformat(sonuc["kota_yenilenme"]) + dt.timedelta(minutes=2)
+        saat_bekle(yenilenme, f"kota ({deneme + 1}/{args.kota_bekle})")
+
+
+def calistir_tur(args):
     gid = args.gorev
     d = durum_oku()
     g = d["gorevler"].get(gid) or sys.exit(f"durum.json'da yok: {gid}")
@@ -538,7 +685,7 @@ def k_calistir(args):
     (tur_dir / "istem.txt").write_text(istem, encoding="utf-8")
 
     g.update(asama="işçide", tur=tur)
-    durum_yaz(d)
+    durum_yaz(d, gid)
     gunluge_yaz(isci, f"{gid} tur {tur} başladı")
 
     if isci == "agy":
@@ -546,14 +693,16 @@ def k_calistir(args):
         pol_dir, hooks_icerik = izin_kur(gid, tur, calisma, ay, metin, bilgi)
 
     son_mesaj = tur_dir / "isci_son_mesaj.txt"
-    komut, stdin_ile = isci_komutu(isci, ay, calisma, son_mesaj)
+    model = bilgi.get("model") or (ay.get("codex_model") if isci == "codex" else None)
+    efor = bilgi.get("efor") or (ay.get("codex_efor") if isci == "codex" else None)
+    komut, stdin_ile = isci_komutu(isci, ay, calisma, son_mesaj, model=model, efor=efor)
     if not stdin_ile:
         komut[komut.index(None)] = istem
     baslangic = dt.datetime.now()
     try:
         kod, cikti, hata, erken, ihlal = isci_calistir(
             komut, calisma, istem if stdin_ile else None,
-            ay.get("zaman_asimi_sn", 1800), ay.get("bitis_sessizlik_sn", 90),
+            tur_suresi(args, bilgi, ay), ay.get("bitis_sessizlik_sn", 90),
             agy_denetim if isci == "agy" else None,
         )
     finally:
@@ -573,6 +722,10 @@ def k_calistir(args):
         (tur_dir / "araclar.log").write_text("\n".join(araclar) + "\n", encoding="utf-8")
 
     kayit = {"tur": tur, "isci": isci, "isci_kodu": kod, "sure_sn": sure, "bitti": simdi()}
+    if model:
+        kayit["model"] = model
+    if efor:
+        kayit["efor"] = efor
     if erken:
         kayit["erken_kapatildi"] = True
     if ihlal:
@@ -611,12 +764,30 @@ def k_calistir(args):
     elif not (calisma / "OZET.md").exists():
         kayit["neden"] = "işçi OZET.md yazmadı (isci.log'a bak)"
 
-    g["turlar"].append(kayit)
-    g["asama"] = "takıldı" if "neden" in kayit else "incelemede"
-    durum_yaz(d)
+    kota = kota_mesaji(cikti + "\n" + hata) if kod != 0 or "neden" in kayit else None
+    if kota:
+        # Altyapı hatası: tur hakkı yemez (elle `iptal` gerekmesin). Klasör kayıt için saklanır.
+        kayit["neden"] = kota
+        yenilenme = kota_saati(cikti + "\n" + hata)
+        if yenilenme:
+            kayit["kota_yenilenme"] = yenilenme.isoformat(timespec="minutes")
+        iptaller = g.setdefault("iptal_turlar", [])
+        yeni_ad = tur_dir.with_name(f"tur-{tur}-kota-{len(iptaller) + 1}")
+        try:
+            tur_dir.rename(yeni_ad)
+        except OSError:
+            yeni_ad = tur_dir  # klasör kilitliyse yerinde kalır; bir sonraki tur numarası yine boşa çıkar
+        iptaller.append({**kayit, "iptal_nedeni": kota, "klasor": yeni_ad.name})
+        g["tur"] = tur - 1
+        g["asama"] = "bekliyor"
+    else:
+        g["turlar"].append(kayit)
+        g["asama"] = "takıldı" if "neden" in kayit else "incelemede"
+    durum_yaz(d, gid)
     gunluge_yaz(isci, f"{gid} tur {tur} bitti (kod {kod}, {sure} sn) → {g['asama']}")
     print(json.dumps(kayit, ensure_ascii=False, indent=2))
     print(f"Çıktı: {tur_dir}")
+    return kayit
 
 
 def karar_uygula(gid, karar, kim="İnceleme ajanı", ek=None):
@@ -634,7 +805,7 @@ def karar_uygula(gid, karar, kim="İnceleme ajanı", ek=None):
         g["asama"] = "takıldı"
     else:
         g["asama"] = "bekliyor"
-    durum_yaz(d)
+    durum_yaz(d, gid)
     gunluge_yaz(kim, f"{gid} tur {g['tur']}: {karar} → {g['asama']}")
     print(f"{gid}: {g['asama']}")
 
@@ -709,11 +880,14 @@ def k_incele(args):
     goruntuler = [Path(y) for k in bilgi.get("goruntuler", "").split(";") if k.strip()
                   for y in glob.glob(str(ince_dir / "cikti" / "**" / k.strip()), recursive=True)]
     ay_ince = dict(ay, claude_model=ay.get("inceleme_model", ay.get("claude_model")))
-    komut, stdin_ile = isci_komutu(inceleyici, ay_ince, ince_dir, ince_dir / "son_mesaj.txt", goruntuler)
+    i_model = bilgi.get("inceleme_model") or (ay.get("codex_model") if inceleyici == "codex" else None)
+    i_efor = bilgi.get("inceleme_efor") or (ay.get("codex_inceleme_efor") if inceleyici == "codex" else None)
+    komut, stdin_ile = isci_komutu(inceleyici, ay_ince, ince_dir, ince_dir / "son_mesaj.txt", goruntuler,
+                                   model=i_model, efor=i_efor)
     gunluge_yaz(inceleyici, f"{gid} tur {tur} incelemesi başladı ({isci} işi)")
     baslangic = time.time()
     kod, cikti, hata, erken, _ = isci_calistir(komut, ince_dir, istem if stdin_ile else None,
-                                               ay.get("zaman_asimi_sn", 1800), ay.get("bitis_sessizlik_sn", 90),
+                                               tur_suresi(args, bilgi, ay), ay.get("bitis_sessizlik_sn", 90),
                                                bitis="INCELEME.md")
     sure = round(time.time() - baslangic)
     (ince_dir / "inceleyici.log").write_text(f"--- stdout ---\n{cikti}\n--- stderr ---\n{hata}", encoding="utf-8")
@@ -722,8 +896,11 @@ def k_incele(args):
     m = re.search(r"^\s*\**Karar:?\**\s*:?\s*\**\s*(GE[CÇ]T[Iİ]|D[UÜ]ZELT)", not_dosyasi.read_text(encoding="utf-8"),
                   re.M | re.I) if not_dosyasi.exists() else None
     if not m:
-        gunluge_yaz(inceleyici, f"{gid} tur {tur} incelemesi sonuçsuz (kod {kod}); {ince_dir.name}/inceleyici.log")
-        sys.exit(f"İnceleme kararı okunamadı (kod {kod}). Bak: {ince_dir}")
+        kota = kota_mesaji(cikti + "\n" + hata)
+        gunluge_yaz(inceleyici, f"{gid} tur {tur} incelemesi sonuçsuz (kod {kod}){'; ' + kota if kota else ''}; "
+                                f"{ince_dir.name}/inceleyici.log")
+        sys.exit(f"İnceleme kararı okunamadı (kod {kod}){': ' + kota + ' — sonra yeniden incele' if kota else ''}. "
+                 f"Bak: {ince_dir}")
     karar = "GECTI" if m.group(1).upper().startswith("GE") else "DUZELT"
     shutil.copy2(not_dosyasi, GERIBILDIRIM / f"{gid}-tur-{tur}.md")
     karar_uygula(gid, karar, inceleyici, {"inceleyici": inceleyici, "inceleme_sure_sn": sure})
@@ -746,9 +923,26 @@ def k_iptal(args):
     iptaller.append({**kayit, "iptal_nedeni": args.neden, "klasor": yeni.name})
     g["tur"] = kayit["tur"] - 1
     g["asama"] = "bekliyor"
-    durum_yaz(d)
+    durum_yaz(d, gid)
     gunluge_yaz("Claude", f"{gid} tur {kayit['tur']} iptal edildi: {args.neden}")
     print(f"{gid}: tur {kayit['tur']} iptal → {yeni.name}, aşama bekliyor")
+
+
+def k_yonlendirme(args):
+    """İş türü → işçi tablosunu gösterir ya da değiştirir (ayarlar.json'a yazar; kullanıcının ayarı)."""
+    ay = ayarlar()
+    tablo = dict(ay["yonlendirme"])
+    if args.tur:
+        if not args.isci:
+            sys.exit(f"{args.tur} → {tablo.get(args.tur, '(tanımsız)')}")
+        dosya = json.loads(AYARLAR.read_text(encoding="utf-8")) if AYARLAR.exists() else {}
+        tablo[args.tur] = args.isci
+        dosya["yonlendirme"] = tablo
+        AYARLAR.write_text(json.dumps(dosya, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        gunluge_yaz("Kullanıcı", f"yönlendirme: {args.tur} → {args.isci}")
+    for tur, isci in sorted(tablo.items()):
+        print(f"  {tur:12s} → {isci}")
+    print(f"  (varsayılan işçi: {ay.get('varsayilan_isci', 'codex')}; değiştir: atolye yonlendirme <tür> <işçi>)")
 
 
 def k_durum(args):
@@ -921,13 +1115,21 @@ def main():
 
     y = alt.add_parser("yeni")
     y.add_argument("baslik")
-    y.add_argument("--isci", choices=["codex", "agy", "claude"], default="codex")
+    y.add_argument("--isci", choices=["codex", "agy", "claude"],
+                   help="işçi (verilmezse --tur'a göre yönlendirme tablosundan, o da yoksa varsayilan_isci)")
+    y.add_argument("--tur", help="iş türü (kod, blender, derleme, test, arastirma, belge, cok_adimli...)")
     y.add_argument("--baz", help="Çalışma kopyası alınacak kaynak klasör")
     y.add_argument("--tur-siniri", type=int, default=3)
     y.set_defaults(f=k_yeni)
 
     c = alt.add_parser("calistir")
     c.add_argument("gorev")
+    c.add_argument("--sure", type=float, help="tur üst sınırı, dakika (görevdeki sure_dk ve ayarı ezer)")
+    zaman = c.add_mutually_exclusive_group()
+    zaman.add_argument("--saat", help="bu saatte başlat (HH:MM; geçmişse yarın)")
+    zaman.add_argument("--sonra", type=float, help="şu kadar dakika sonra başlat")
+    c.add_argument("--kota-bekle", type=int, nargs="?", const=1, default=0,
+                   help="kota yüzünden düşerse yenilenme saatinde yeniden dene (en fazla N kez, varsayılan 1)")
     c.set_defaults(f=k_calistir)
 
     k = alt.add_parser("karar")
@@ -938,6 +1140,7 @@ def main():
 
     n = alt.add_parser("incele", help="İncelemeyi matristeki bir inceleyiciye yaptır, kararı işle")
     n.add_argument("gorev")
+    n.add_argument("--sure", type=float, help="inceleme üst sınırı, dakika")
     n.add_argument("--inceleyici", choices=["codex", "claude", "agy"],
                    help="Yöneticinin seçimi; yoksa görevdeki `inceleyici:`, yoksa matrisin ilk sırası")
     n.set_defaults(f=k_incele)
@@ -946,6 +1149,11 @@ def main():
     i.add_argument("gorev")
     i.add_argument("neden")
     i.set_defaults(f=k_iptal)
+
+    yo = alt.add_parser("yonlendirme", help="iş türü → işçi tablosunu göster/değiştir")
+    yo.add_argument("tur", nargs="?")
+    yo.add_argument("isci", nargs="?", choices=["codex", "agy", "claude"])
+    yo.set_defaults(f=k_yonlendirme)
 
     s = alt.add_parser("durum")
     s.add_argument("gorev", nargs="?")
