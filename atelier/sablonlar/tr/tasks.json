@@ -1,0 +1,88 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Atölye: durum",
+      "type": "shell",
+      "command": "atolye durum",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atölye: yeni görev",
+      "type": "shell",
+      "command": "atolye yeni \"${input:baslik}\" --tur ${input:tur}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atölye: çalıştır",
+      "type": "shell",
+      "command": "atolye calistir ${input:gorev}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atölye: incele",
+      "type": "shell",
+      "command": "atolye incele ${input:gorev} --inceleyici ${input:inceleyici}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atölye: karar",
+      "type": "shell",
+      "command": "atolye karar ${input:gorev} ${input:karar} --kim kullanıcı",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atölye: yönlendirme",
+      "type": "shell",
+      "command": "atolye yonlendirme",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "gorev",
+      "type": "promptString",
+      "description": "Görev kimliği",
+      "default": "gorev-001"
+    },
+    {
+      "id": "baslik",
+      "type": "promptString",
+      "description": "Görev başlığı"
+    },
+    {
+      "id": "inceleyici",
+      "type": "pickString",
+      "description": "İnceleyici (matrise uymalı)",
+      "options": [
+        "codex",
+        "claude"
+      ],
+      "default": "codex"
+    },
+    {
+      "id": "karar",
+      "type": "pickString",
+      "description": "Karar",
+      "options": [
+        "GECTI",
+        "DUZELT"
+      ]
+    },
+    {
+      "id": "tur",
+      "type": "pickString",
+      "description": "İş türü (yönlendirme tablosu)",
+      "options": [
+        "kod",
+        "blender",
+        "derleme",
+        "test",
+        "arastirma",
+        "belge",
+        "cok_adimli"
+      ],
+      "default": "kod"
+    }
+  ]
+}

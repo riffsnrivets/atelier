@@ -13,7 +13,7 @@ Bu klasör bir yapay zekâ atölyesi. Claude yönetici; Codex, Antigravity (agy)
 | `geribildirim/gorev-NNN-tur-N-duzeltme.md` | Sonraki tura hedefli talimat | Yönetici |
 | `izinler/` | agy komut politikası ve izin kayıtları | Dağıtıcı |
 | `durum.json`, `gunluk.md` | Görev aşamaları ve olay günlüğü | Yalnızca dağıtıcı |
-| `ayarlar.json` | Araç yolları, modeller, inceleme matrisi | Kullanıcı |
+| `ayarlar.json` | Araç yolları, modeller, yönlendirme, derleme komutu, inceleme matrisi | Kullanıcı |
 
 ## Komutlar
 
@@ -23,6 +23,7 @@ atolye yeni "Başlık" --isci codex|agy|claude [--baz kaynak/klasor]
 atolye calistir gorev-NNN
 atolye incele gorev-NNN [--inceleyici codex|claude]
 atolye karar gorev-NNN GECTI|DUZELT
+atolye yonlendirme [tür işçi]
 atolye iptal gorev-NNN "neden"
 ```
 
@@ -43,7 +44,7 @@ VS Code'da: Terminal → Run Task → "Atölye: ..." görevleri aynı komutları
 Bu klasörde Claude Code olarak açıldıysan yöneticisin. Kullanıcı bir iş istediğinde:
 
 1. **Görevi yaz:** `atolye yeni "Başlık" --isci X`, sonra `gorevler/gorev-NNN.md`'ye hedef, ölçülebilir kabul kriterleri ve Dokunma/Koru listelerini yaz.
-2. **İşçiyi seç:** önce kullanıcının tablosu: `atolye yonlendirme` (görevi `atolye yeni "..." --tur <tür>` ile aç). Tabloda karşılığı yoksa: kod, QuakeC/C, Blender ve komut çalıştırıp dosya üreten her iş → codex. agy yalnız dosya yazmayla biten küçük işler (araştırma, belge, kısa kod): atölyede agy'nin kum havuzu komutla dosya üretmeye izin vermiyor. Çok adımlı, alt ajan gerektiren işler → claude. Görevleri 30 dk'lık tura sığacak kadar küçük tut.
+2. **İşçiyi seç:** önce kullanıcının tablosu: `atolye yonlendirme` (görevi `atolye yeni "..." --tur <tür>` ile aç). Tabloda karşılığı yoksa: kod, Blender ve komut çalıştırıp dosya üreten her iş → codex. agy yalnız dosya yazmayla biten küçük işler (araştırma, belge, kısa kod): atölyede agy'nin kum havuzu komutla dosya üretmeye izin vermiyor. Çok adımlı, alt ajan gerektiren işler → claude. Görevleri 30 dk'lık tura sığacak kadar küçük tut.
 3. **Çalıştır:** `atolye calistir gorev-NNN`. Uzun sürer (agy 5-12 dk); arka planda çalıştır, beklerken kullanıcıyı kısa tut.
 4. **İncelet:** `atolye incele gorev-NNN --inceleyici X`. Matrise uy. Rutin işlerde codex, kaynak doğrulama, son tur ya da önemli işlerde claude.
 5. **DÜZELT ise:** inceleme notunu oku, `geribildirim/gorev-NNN-tur-N-duzeltme.md`'ye yalnızca başarısız kriterleri hedefleyen somut talimat yaz (dosya, satır, doğru değer, kaynak; "Koru:" listesi). Tekrar çalıştır.
@@ -60,7 +61,9 @@ Ayrıntılar: `ATOLYE_KILAVUZU.md`.
 isci: codex            # codex | agy | claude
 tur_siniri: 3
 baz: C:/proje/src      # varsa: her tur bu klasörün kopyasında çalışılır, diff alınır
-derleme: evet          # evet ise FTEQCC ile derlenir (derleyici: yol ile değiştirilebilir)
+derleme: evet          # evet ise tur sonunda derleme komutu çalışır
+derleme_komutu: npm run build   # derleme komutu (çalışma klasöründe; varsayılan ayarlar.json derleme_komutu)
+derleme_cikti: dist/app.js      # isteğe bağlı: derleme sonrası var olması gereken dosya
 baglam: C:/a/*.md      # baz'sız görevlerde işçiye kopyalanacak bağlam dosyaları (; ile ayrılır)
 izin: ^blender\b.*     # agy için ek komut izni kalıpları (;; ile ayrılır)
 inceleyici: codex      # yöneticinin varsayılan seçimi (matrise uymalı)

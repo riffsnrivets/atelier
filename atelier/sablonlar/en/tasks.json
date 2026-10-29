@@ -1,0 +1,48 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Atelier: status",
+      "type": "shell",
+      "command": "atelier status",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atelier: new task",
+      "type": "shell",
+      "command": "atelier new \"${input:title}\" --type ${input:type}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atelier: run",
+      "type": "shell",
+      "command": "atelier run ${input:task}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atelier: review",
+      "type": "shell",
+      "command": "atelier review ${input:task} --reviewer ${input:reviewer}",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atelier: decide",
+      "type": "shell",
+      "command": "atelier decide ${input:task} ${input:decision} --by user",
+      "problemMatcher": []
+    },
+    {
+      "label": "Atelier: routing",
+      "type": "shell",
+      "command": "atelier route",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {"id": "task", "type": "promptString", "description": "Task id", "default": "task-001"},
+    {"id": "title", "type": "promptString", "description": "Task title"},
+    {"id": "type", "type": "pickString", "description": "Task type (routing table)", "options": ["code", "blender", "build", "test", "research", "docs", "multi_step"], "default": "code"},
+    {"id": "reviewer", "type": "pickString", "description": "Reviewer (must fit the matrix)", "options": ["codex", "claude"], "default": "codex"},
+    {"id": "decision", "type": "pickString", "description": "Decision", "options": ["PASS", "FIX"]}
+  ]
+}
